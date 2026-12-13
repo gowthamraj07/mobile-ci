@@ -23,16 +23,44 @@ name: CMP PR check (reusable)
 #
 # Conventions the caller app follows (all overridable via inputs):
 #   - Android module named `composeApp`, with :lintDebug / :testDebugUnitTest /
-#     :verifyRoborazziDebug / :assembleDebug tasks (the fleet baseline).
+#     :verifyRoborazziDebug / :assembleDebug tasks (the pre-AGP 9 fleet baseline).
+#   - AGP 9 apps (KMP library `composeApp` + application `androidApp`) pass:
+#       android-app-module: androidApp
+#       android-unit-test-task: testAndroidHostTest
+#       screenshot-verify-task: verifyRoborazziAndroidHostTest
 #   - iOS project at `iosApp/iosApp.xcodeproj`, scheme `iosApp`, built directly
 #     (no CocoaPods — the fleet-standard direct-framework integration).
 on:
   workflow_call:
     inputs:
       android-module:
-        description: Gradle module that builds/tests the app.
+        description: >-
+          Gradle module that holds the shared code: it runs the iOS compiles and the
+          Android unit/screenshot tests, and (unless android-app-module is set) also
+          lints and assembles the Android app.
         type: string
         default: composeApp
+      android-app-module:
+        description: >-
+          Gradle module that IS the Android application, when it is not android-module.
+          AGP 9 refuses an Android app plugin next to kotlin.multiplatform, so a split
+          app passes `androidApp` here: lint and assemble run there. Blank = android-module.
+        type: string
+        default: ""
+      android-unit-test-task:
+        description: >-
+          Unit-test task, run in android-module (or a fully qualified `:module:task`).
+          A KMP library on com.android.kotlin.multiplatform.library uses
+          `testAndroidHostTest`. Blank = `testDebugUnitTest`.
+        type: string
+        default: ""
+      screenshot-verify-task:
+        description: >-
+          Roborazzi verify task, run in android-module (or a fully qualified
+          `:module:task`). Under the KMP Android library plugin it is
+          `verifyRoborazziAndroidHostTest`. Blank = `verifyRoborazziDebug`.
+        type: string
+        default: ""
       ios-directory:
         description: Directory holding the iOS Xcode project (used by the path filter).
         type: string
@@ -64,11 +92,11 @@ on:
         type: boolean
         default: true
       run-android-lint:
-        description: Run `./gradlew :<module>:lintDebug`.
+        description: Run Android lint (`:<android-app-module>:lintDebug`).
         type: boolean
         default: true
       run-screenshot-tests:
-        description: Run Roborazzi `:<module>:verifyRoborazziDebug` alongside unit tests.
+        description: Run the Roborazzi verify task (see screenshot-verify-task) alongside unit tests.
         type: boolean
         default: true
       ios-workspace:
@@ -164,23 +192,44 @@ jobs:
           key: konan-${{ runner.os }}-${{ hashFiles('settings.gradle.kts', format('{0}/build.gradle.kts', inputs.android-module)) }}
           restore-keys: konan-${{ runner.os }}-
 
+      # Maps the module/task inputs to Gradle task paths. Blank inputs give the
+      # pre-AGP 9 single-module shape, so callers that pass nothing are unchanged.
+      # Logic stays inline (tests/test_android_tasks.py runs this block).
+      - name: Resolve Android tasks
+        id: tasks
+        env:
+          ANDROID_MODULE: ${{ inputs.android-module }}
+          ANDROID_APP_MODULE: ${{ inputs.android-app-module }}
+          UNIT_TEST_TASK: ${{ inputs.android-unit-test-task }}
+          SCREENSHOT_TASK: ${{ inputs.screenshot-verify-task }}
+        run: |
+          app="${ANDROID_APP_MODULE:-$ANDROID_MODULE}"
+          qualify() { case "$1" in :*) echo "$1" ;; *) echo ":${ANDROID_MODULE}:$1" ;; esac; }
+          {
+            echo "app-module=${app}"
+            echo "lint=:${app}:lintDebug"
+            echo "assemble=:${app}:assembleDebug"
+            echo "unit=$(qualify "${UNIT_TEST_TASK:-testDebugUnitTest}")"
+            echo "screenshot=$(qualify "${SCREENSHOT_TASK:-verifyRoborazziDebug}")"
+          } >> "$GITHUB_OUTPUT"
+
       - name: detekt (static analysis + ktlint-style formatting)
         if: ${{ inputs.run-detekt }}
         run: ./gradlew detekt --stacktrace
 
       - name: Android Lint
         if: ${{ inputs.run-android-lint }}
-        run: ./gradlew :${{ inputs.android-module }}:lintDebug --stacktrace
+        run: ./gradlew ${{ steps.tasks.outputs.lint }} --stacktrace
 
       - name: Unit tests
-        run: ./gradlew :${{ inputs.android-module }}:testDebugUnitTest --stacktrace
+        run: ./gradlew ${{ steps.tasks.outputs.unit }} --stacktrace
 
       - name: Roborazzi screenshot verification
         if: ${{ inputs.run-screenshot-tests }}
-        run: ./gradlew :${{ inputs.android-module }}:verifyRoborazziDebug --stacktrace
+        run: ./gradlew ${{ steps.tasks.outputs.screenshot }} --stacktrace
 
       - name: Assemble debug APK
-        run: ./gradlew :${{ inputs.android-module }}:assembleDebug --stacktrace
+        run: ./gradlew ${{ steps.tasks.outputs.assemble }} --stacktrace
 
       # ubuntu can't link an iOS binary; compiling the simulator target's Kotlin
       # (klib/metadata) catches iosMain breakage cheaply. Full build → ios-check.
@@ -203,6 +252,7 @@ jobs:
             ${{ inputs.android-module }}/build/reports/
             ${{ inputs.android-module }}/build/outputs/roborazzi/
             ${{ inputs.android-module }}/build/test-results/
+            ${{ steps.tasks.outputs.app-module }}/build/reports/
 
   # ---------------------------------------------------------------------------
   # Full iOS build + link on macOS. Catches Swift-side and framework-link breakage
